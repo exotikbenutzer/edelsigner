@@ -1,0 +1,878 @@
+name: Patch, Sign, OTA and Pages Portal
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Dogrudan .ipa indirme linki (veya bos birakip asagida source_repo + source_run_id girin)"
+        required: false
+        type: string
+        default: ""
+      source_repo:
+        description: "(Opsiyonel) Kaynak repo (ornek: kullanici/fork-repo)"
+        required: false
+        type: string
+        default: ""
+      source_run_id:
+        description: "(Opsiyonel) Artifact iceren kaynak workflow run ID"
+        required: false
+        type: string
+        default: ""
+      artifact_name:
+        description: "(Opsiyonel) Kaynak workflow artifact adi"
+        required: false
+        type: string
+        default: "built-ipa-package"
+      app_slug:
+        description: "Uygulama anahtari (bos birakilirsa IPA Info.plist adindan otomatik uretilir)"
+        required: false
+        type: string
+        default: ""
+      inject_fbp_notify_bridge:
+        description: "FBPNotifyBridge.dylib enjekte et"
+        required: false
+        type: boolean
+        default: false
+      inject_zx_plugins:
+        description: "ipapatch (zxPluginsInject) enjeksiyonu uygula"
+        required: false
+        type: boolean
+        default: true
+      sign_target:
+        description: "Hangi hedef(ler) icin imzalansin?"
+        required: false
+        type: choice
+        default: both
+        options:
+          - both
+          - device1
+          - device2
+          - custom
+      custom_p12_base64:
+        description: "(Opsiyonel - bos birakilirsa bypass edilir) Ozel .p12 base64"
+        required: false
+        type: string
+        default: ""
+      custom_p12_password:
+        description: "(Opsiyonel - bos birakilirsa bypass edilir) Ozel .p12 parolasi"
+        required: false
+        type: string
+        default: ""
+      custom_provision_base64:
+        description: "(Opsiyonel - bos birakilirsa bypass edilir) Ozel .mobileprovision base64"
+        required: false
+        type: string
+        default: ""
+
+  repository_dispatch:
+    types: [ipa-ready]
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: patch-sign-ota-${{ github.event.client_payload.app_slug || inputs.app_slug || 'universal' }}
+  cancel-in-progress: false
+
+jobs:
+  patch-sign-ota:
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Normalize Inputs and Bypass Rules
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISP_IPA_URL: ${{ github.event.client_payload.ipa_url }}
+          DISP_SOURCE_REPO: ${{ github.event.client_payload.source_repo }}
+          DISP_SOURCE_RUN_ID: ${{ github.event.client_payload.source_run_id }}
+          DISP_ARTIFACT_NAME: ${{ github.event.client_payload.artifact_name }}
+          DISP_APP_SLUG: ${{ github.event.client_payload.app_slug }}
+          DISP_FBP: ${{ github.event.client_payload.inject_fbp_notify_bridge }}
+          DISP_ZX: ${{ github.event.client_payload.inject_zx_plugins }}
+          DISP_TARGET: ${{ github.event.client_payload.sign_target }}
+          DISP_P12_B64: ${{ github.event.client_payload.custom_p12_base64 }}
+          DISP_P12_PASS: ${{ github.event.client_payload.custom_p12_password }}
+          DISP_PROV_B64: ${{ github.event.client_payload.custom_provision_base64 }}
+
+          IN_IPA_URL: ${{ inputs.ipa_url }}
+          IN_SOURCE_REPO: ${{ inputs.source_repo }}
+          IN_SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          IN_ARTIFACT_NAME: ${{ inputs.artifact_name }}
+          IN_APP_SLUG: ${{ inputs.app_slug }}
+          IN_FBP: ${{ inputs.inject_fbp_notify_bridge }}
+          IN_ZX: ${{ inputs.inject_zx_plugins }}
+          IN_TARGET: ${{ inputs.sign_target }}
+          IN_P12_B64: ${{ inputs.custom_p12_base64 }}
+          IN_P12_PASS: ${{ inputs.custom_p12_password }}
+          IN_PROV_B64: ${{ inputs.custom_provision_base64 }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "repository_dispatch" ]; then
+            IPA_URL="${DISP_IPA_URL:-}"
+            SOURCE_REPO="${DISP_SOURCE_REPO:-}"
+            SOURCE_RUN_ID="${DISP_SOURCE_RUN_ID:-}"
+            ARTIFACT_NAME="${DISP_ARTIFACT_NAME:-built-ipa-package}"
+            RAW_SLUG="${DISP_APP_SLUG:-}"
+            INJECT_FBP="${DISP_FBP:-false}"
+            INJECT_ZX="${DISP_ZX:-true}"
+            SIGN_TARGET="${DISP_TARGET:-both}"
+            CUSTOM_P12_B64="${DISP_P12_B64:-}"
+            CUSTOM_P12_PASS="${DISP_P12_PASS:-}"
+            CUSTOM_PROV_B64="${DISP_PROV_B64:-}"
+          else
+            IPA_URL="${IN_IPA_URL:-}"
+            SOURCE_REPO="${IN_SOURCE_REPO:-}"
+            SOURCE_RUN_ID="${IN_SOURCE_RUN_ID:-}"
+            ARTIFACT_NAME="${IN_ARTIFACT_NAME:-built-ipa-package}"
+            RAW_SLUG="${IN_APP_SLUG:-}"
+            INJECT_FBP="${IN_FBP:-false}"
+            INJECT_ZX="${IN_ZX:-true}"
+            SIGN_TARGET="${IN_TARGET:-both}"
+            CUSTOM_P12_B64="${IN_P12_B64:-}"
+            CUSTOM_P12_PASS="${IN_P12_PASS:-}"
+            CUSTOM_PROV_B64="${IN_PROV_B64:-}"
+          fi
+
+          if [ -z "$IPA_URL" ] && { [ -z "$SOURCE_REPO" ] || [ -z "$SOURCE_RUN_ID" ]; }; then
+            echo "::error::Gecerli bir ipa_url veya (source_repo + source_run_id) bilgisi gerekli!"
+            exit 1
+          fi
+
+          USE_CUSTOM="false"
+          if [ -n "${CUSTOM_P12_B64:-}" ] || [ -n "${CUSTOM_PROV_B64:-}" ]; then
+            if [ -z "${CUSTOM_P12_B64:-}" ] || [ -z "${CUSTOM_PROV_B64:-}" ]; then
+              echo "::error::Ozel sertifika kullanmak icin hem custom_p12_base64 hem de custom_provision_base64 girilmelidir!"
+              exit 1
+            fi
+            USE_CUSTOM="true"
+          elif [ -n "${CUSTOM_P12_PASS:-}" ]; then
+            echo "::warning::custom_p12_password girildi ancak .p12 / .mobileprovision bos; ozel sertifika bypass edildi."
+          fi
+
+          SIGN_1="false"
+          SIGN_2="false"
+          SIGN_CUSTOM="false"
+
+          case "$SIGN_TARGET" in
+            both)
+              SIGN_1="true"
+              SIGN_2="true"
+              [ "$USE_CUSTOM" = "true" ] && SIGN_CUSTOM="true"
+              ;;
+            device1)
+              SIGN_1="true"
+              [ "$USE_CUSTOM" = "true" ] && SIGN_CUSTOM="true"
+              ;;
+            device2)
+              SIGN_2="true"
+              [ "$USE_CUSTOM" = "true" ] && SIGN_CUSTOM="true"
+              ;;
+            custom)
+              if [ "$USE_CUSTOM" != "true" ]; then
+                echo "::error::sign_target=custom secildi ancak ozel sertifika (.p12 ve .mobileprovision) bos birakildi!"
+                exit 1
+              fi
+              SIGN_CUSTOM="true"
+              ;;
+            *)
+              echo "::error::Gecersiz sign_target degeri: $SIGN_TARGET"
+              exit 1
+              ;;
+          esac
+
+          {
+            echo "IPA_URL=${IPA_URL}"
+            echo "SOURCE_REPO=${SOURCE_REPO}"
+            echo "SOURCE_RUN_ID=${SOURCE_RUN_ID}"
+            echo "ARTIFACT_NAME=${ARTIFACT_NAME}"
+            echo "RAW_SLUG=${RAW_SLUG}"
+            echo "INJECT_FBP=${INJECT_FBP}"
+            echo "INJECT_ZX=${INJECT_ZX}"
+            echo "SIGN_TARGET=${SIGN_TARGET}"
+            echo "SIGN_1=${SIGN_1}"
+            echo "SIGN_2=${SIGN_2}"
+            echo "SIGN_CUSTOM=${SIGN_CUSTOM}"
+            echo "CUSTOM_P12_B64=${CUSTOM_P12_B64}"
+            echo "CUSTOM_P12_PASS=${CUSTOM_P12_PASS}"
+            echo "CUSTOM_PROV_B64=${CUSTOM_PROV_B64}"
+          } >> "$GITHUB_ENV"
+
+          echo "Tetikleme: ${EVENT_NAME} | FBP: ${INJECT_FBP} | zxPlugins: ${INJECT_ZX} | Hedef: ${SIGN_TARGET}"
+
+      - name: Fetch Source IPA (Artifact or Direct URL) and Resolve App Slug
+        env:
+          GH_TOKEN: ${{ secrets.FORK_REPOS_TOKEN }}
+          FALLBACK_TOKEN: ${{ github.token }}
+          IPA_URL: ${{ env.IPA_URL }}
+          SOURCE_REPO: ${{ env.SOURCE_REPO }}
+          SOURCE_RUN_ID: ${{ env.SOURCE_RUN_ID }}
+          ARTIFACT_NAME: ${{ env.ARTIFACT_NAME }}
+          RAW_SLUG: ${{ env.RAW_SLUG }}
+        run: |
+          set -euo pipefail
+
+          rm -rf work_dir source_input.ipa art_dl
+          mkdir -p work_dir art_dl
+
+          if [ -n "$SOURCE_REPO" ] && [ -n "$SOURCE_RUN_ID" ]; then
+            ACTIVE_TOKEN="${GH_TOKEN:-${FALLBACK_TOKEN:-}}"
+            GH_TOKEN="$ACTIVE_TOKEN" gh run download "$SOURCE_RUN_ID" \
+              --repo "$SOURCE_REPO" \
+              --name "${ARTIFACT_NAME:-built-ipa-package}" \
+              --dir art_dl
+
+            FOUND_IPA="$(find art_dl -type f -name '*.ipa' | head -n 1 || true)"
+            if [ -z "$FOUND_IPA" ] || [ ! -s "$FOUND_IPA" ]; then
+              echo "::error::Artifact icinde .ipa dosyasi bulunamadi!"
+              exit 1
+            fi
+            cp "$FOUND_IPA" source_input.ipa
+            rm -rf art_dl
+          else
+            if [[ "$IPA_URL" != http://* && "$IPA_URL" != https://* ]]; then
+              echo "::error::Gecerli bir ipa_url veya source_repo + source_run_id girilmelidir!"
+              exit 1
+            fi
+            curl -fsSL "$IPA_URL" -o source_input.ipa
+          fi
+
+          test -s source_input.ipa
+          unzip -tq source_input.ipa >/dev/null
+          cp source_input.ipa work_dir/current.ipa
+
+          RESOLVED_SLUG="$(python3 - <<'PY'
+          import os, plistlib, re, zipfile
+
+          raw_slug = os.environ.get("RAW_SLUG", "").strip()
+          if raw_slug:
+              slug = re.sub(r"[^a-z0-9]+", "-", raw_slug.lower()).strip("-")
+              print(slug or "app")
+              raise SystemExit(0)
+
+          ipa_path = "work_dir/current.ipa"
+          app_title = ""
+          with zipfile.ZipFile(ipa_path, "r") as zf:
+              info_members = [
+                  n for n in zf.namelist()
+                  if n.startswith("Payload/") and n.endswith(".app/Info.plist") and n.count("/") == 2
+              ]
+              if info_members:
+                  data = plistlib.loads(zf.read(info_members[0]))
+                  app_title = str(data.get("CFBundleDisplayName") or data.get("CFBundleName") or "").strip()
+
+          slug = re.sub(r"[^a-z0-9]+", "-", app_title.lower()).strip("-")
+          print(slug or "app")
+          PY
+          )"
+
+          echo "APP_SLUG=${RESOLVED_SLUG}" >> "$GITHUB_ENV"
+          echo "Kaynak IPA hazir | Otomatik/Secilen Uygulama Slug: ${RESOLVED_SLUG}"
+
+      - name: Cache Tools (ipapatch and zsign)
+        id: tools_cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            tools_bin/ipapatch
+            tools_bin/zsign
+          key: ios-sign-tools-ubuntu2404-ipapatch-v2.1.3-zsign-v1.1.3
+
+      - name: Install ipapatch (Cached)
+        if: ${{ env.INJECT_ZX == 'true' }}
+        env:
+          IPAPATCH_VERSION: v2.1.3
+        run: |
+          set -euo pipefail
+
+          mkdir -p tools_bin
+          if [ ! -x tools_bin/ipapatch ]; then
+            curl -fsSL -o tools_bin/ipapatch \
+              "https://github.com/asdfzxcvbn/ipapatch/releases/download/${IPAPATCH_VERSION}/ipapatch.linux-amd64"
+            chmod +x tools_bin/ipapatch
+          fi
+          ./tools_bin/ipapatch --version
+          sudo cp tools_bin/ipapatch /usr/local/bin/ipapatch
+          sudo chmod +x /usr/local/bin/ipapatch
+
+      - name: Inject FBPNotifyBridge.dylib (Optional)
+        if: ${{ env.INJECT_FBP == 'true' }}
+        env:
+          DYLIB_URL: https://github.com/shajon-dev/Facebook-Plus/releases/download/v1.1.2/FBPNotifyBridge.dylib
+        run: |
+          set -euo pipefail
+
+          curl -fsSL "$DYLIB_URL" -o FBPNotifyBridge.dylib
+          test -s FBPNotifyBridge.dylib
+          file FBPNotifyBridge.dylib | grep -qi "Mach-O"
+
+          rm -rf fbp_extract
+          mkdir -p fbp_extract
+          unzip -q work_dir/current.ipa -d fbp_extract
+
+          APP_DIR="$(find fbp_extract/Payload -maxdepth 1 -name '*.app' | head -n 1)"
+          if [ -z "$APP_DIR" ] || [ ! -d "$APP_DIR" ]; then
+            echo "::error::Payload icinde .app bulunamadi!"
+            exit 1
+          fi
+
+          cp FBPNotifyBridge.dylib "$APP_DIR/FBPNotifyBridge.dylib"
+
+          if [ -d "$APP_DIR/PlugIns" ]; then
+            for ext in "$APP_DIR"/PlugIns/*.appex; do
+              [ -d "$ext" ] || continue
+              cp FBPNotifyBridge.dylib "$ext/FBPNotifyBridge.dylib"
+            done
+          fi
+
+          if command -v ipapatch >/dev/null 2>&1; then
+            (cd fbp_extract && zip -qr ../fbp_staged.ipa Payload)
+            ipapatch \
+              --input fbp_staged.ipa \
+              --output work_dir/current.ipa \
+              --dylib FBPNotifyBridge.dylib \
+              --noconfirm
+            rm -f fbp_staged.ipa
+          else
+            (cd fbp_extract && zip -qr ../work_dir/current.ipa Payload)
+          fi
+
+          test -s work_dir/current.ipa
+          unzip -tq work_dir/current.ipa >/dev/null
+          rm -rf fbp_extract FBPNotifyBridge.dylib
+          echo "FBPNotifyBridge.dylib enjeksiyonu tamamlandi."
+
+      - name: Inject zxPluginsInject via ipapatch (Optional)
+        if: ${{ env.INJECT_ZX == 'true' }}
+        run: |
+          set -euo pipefail
+
+          ipapatch \
+            --input work_dir/current.ipa \
+            --output work_dir/patched_final.ipa \
+            --noconfirm
+
+          test -s work_dir/patched_final.ipa
+          unzip -tq work_dir/patched_final.ipa >/dev/null
+          mv work_dir/patched_final.ipa work_dir/current.ipa
+          echo "zxPluginsInject (ipapatch) enjeksiyonu tamamlandi."
+
+      - name: Install zsign (Cached or Built Once)
+        run: |
+          set -euo pipefail
+
+          mkdir -p tools_bin
+          if [ ! -x tools_bin/zsign ]; then
+            ZSIGN_VER="v1.1.3"
+            TAR_NAME="zsign-linux-x86_64.tar.gz"
+            if curl -fsSL "https://github.com/zhlynn/zsign/releases/download/${ZSIGN_VER}/${TAR_NAME}" -o "${TAR_NAME}" 2>/dev/null; then
+              mkdir -p zsign_bin_dir
+              tar -xzf "${TAR_NAME}" -C zsign_bin_dir
+              BIN_PATH="$(find zsign_bin_dir -type f -name "zsign" | head -n 1)"
+              test -n "$BIN_PATH"
+              cp "$BIN_PATH" tools_bin/zsign
+              chmod +x tools_bin/zsign
+              rm -rf "${TAR_NAME}" zsign_bin_dir
+            else
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq build-essential g++ libssl-dev zlib1g-dev git
+              rm -rf zsign_src
+              git clone --quiet --depth 1 https://github.com/zhlynn/zsign.git zsign_src
+              (
+                cd zsign_src
+                CMAKE_FILE="$(find . -maxdepth 3 -name "CMakeLists.txt" | head -n 1 || true)"
+                if [ -n "$CMAKE_FILE" ]; then
+                  CMAKE_DIR="$(dirname "$CMAKE_FILE")"
+                  mkdir -p build_tmp
+                  (cd build_tmp && cmake "../$CMAKE_DIR" && make -j"$(nproc)")
+                  FOUND_BIN="$(find build_tmp -type f -name "zsign" -executable | head -n 1 || true)"
+                  [ -n "$FOUND_BIN" ] && cp "$FOUND_BIN" zsign_out
+                fi
+                if [ ! -f zsign_out ] && [ -f INSTALL.sh ]; then
+                  chmod +x INSTALL.sh
+                  ./INSTALL.sh || true
+                  FOUND_BIN="$(find . -maxdepth 3 -type f -name "zsign" -executable | head -n 1 || true)"
+                  [ -n "$FOUND_BIN" ] && cp "$FOUND_BIN" zsign_out
+                fi
+                if [ ! -f zsign_out ]; then
+                  mapfile -t CPP_FILES < <(find . -name "*.cpp" | sort)
+                  g++ "${CPP_FILES[@]}" -I. -lcrypto -lssl -lz -pthread -O3 -o zsign_out
+                fi
+              )
+              test -s zsign_src/zsign_out
+              cp zsign_src/zsign_out tools_bin/zsign
+              chmod +x tools_bin/zsign
+              rm -rf zsign_src
+            fi
+          fi
+
+          sudo cp tools_bin/zsign /usr/local/bin/zsign
+          sudo chmod +x /usr/local/bin/zsign
+          command -v zsign
+          echo "zsign hazir: $(command -v zsign)"
+
+      - name: Sign IPA (Fixed + Optional Custom) and Check Certificate Expiry
+        env:
+          SIGN_1: ${{ env.SIGN_1 }}
+          SIGN_2: ${{ env.SIGN_2 }}
+          SIGN_CUSTOM: ${{ env.SIGN_CUSTOM }}
+          P12_BASE64_1: ${{ secrets.P12_BASE64 }}
+          P12_PASSWORD_1: ${{ secrets.P12_PASSWORD }}
+          PROVISION_BASE64_1: ${{ secrets.PROVISION_BASE64 }}
+          P12_BASE64_2: ${{ secrets.P12_BASE64_2 }}
+          P12_PASSWORD_2: ${{ secrets.P12_PASSWORD_2 }}
+          PROVISION_BASE64_2: ${{ secrets.PROVISION_BASE64_2 }}
+          CUSTOM_P12_B64: ${{ env.CUSTOM_P12_B64 }}
+          CUSTOM_P12_PASS: ${{ env.CUSTOM_P12_PASS }}
+          CUSTOM_PROV_B64: ${{ env.CUSTOM_PROV_B64 }}
+        run: |
+          set -euo pipefail
+
+          SRC_IPA="work_dir/current.ipa"
+          test -s "$SRC_IPA"
+          > "$RUNNER_TEMP/cert_warnings.txt"
+
+          check_p12_expiry() {
+            local p12_file="$1"
+            local p12_pass="$2"
+            local label="$3"
+
+            local enddate_str
+            enddate_str="$(openssl pkcs12 -in "$p12_file" -passin "pass:${p12_pass:-}" -nokeys -clcerts 2>/dev/null \
+              | openssl x509 -noout -enddate 2>/dev/null \
+              | sed 's/^notAfter=//' || true)"
+
+            if [ -n "$enddate_str" ]; then
+              local end_epoch now_epoch days_left
+              end_epoch="$(date -u -d "$enddate_str" +%s 2>/dev/null || echo 0)"
+              now_epoch="$(date -u +%s)"
+              if [ "$end_epoch" -gt 0 ]; then
+                days_left="$(( (end_epoch - now_epoch) / 86400 ))"
+                echo "${label} bitis tarihi: ${enddate_str} (${days_left} gun kaldi)"
+                if [ "$days_left" -le 15 ]; then
+                  echo "⚠️ **${label} Uyarısı:** Sertifikanın bitmesine **${days_left} gün** kaldı (${enddate_str})." >> "$RUNNER_TEMP/cert_warnings.txt"
+                fi
+              fi
+            fi
+          }
+
+          sign_ipa_with_cert() {
+            local p12_b64="$1"
+            local p12_pass="$2"
+            local prov_b64="$3"
+            local out_ipa="$4"
+            local cert_label="$5"
+
+            if [ -z "${p12_b64:-}" ] || [ -z "${prov_b64:-}" ]; then
+              echo "::error::${cert_label} icin .p12 veya .mobileprovision eksik!"
+              exit 1
+            fi
+
+            printf '%s' "$p12_b64" | tr -d '[:space:]' | base64 --decode > tmp_cert.p12
+            printf '%s' "$prov_b64" | tr -d '[:space:]' | base64 --decode > tmp_prof.mobileprovision
+            test -s tmp_cert.p12
+            test -s tmp_prof.mobileprovision
+
+            check_p12_expiry "tmp_cert.p12" "${p12_pass:-}" "$cert_label"
+
+            zsign \
+              -k tmp_cert.p12 \
+              -p "${p12_pass:-}" \
+              -m tmp_prof.mobileprovision \
+              -o "$out_ipa" \
+              "$SRC_IPA"
+
+            test -s "$out_ipa"
+            unzip -tq "$out_ipa" >/dev/null
+            rm -f tmp_cert.p12 tmp_prof.mobileprovision
+            echo "${cert_label} imzalama tamamlandi -> $out_ipa"
+          }
+
+          if [ "$SIGN_1" = "true" ]; then
+            sign_ipa_with_cert "$P12_BASE64_1" "$P12_PASSWORD_1" "$PROVISION_BASE64_1" "work_dir/signed_1.ipa" "Sabit Sertifika 1"
+          fi
+
+          if [ "$SIGN_2" = "true" ]; then
+            sign_ipa_with_cert "$P12_BASE64_2" "$P12_PASSWORD_2" "$PROVISION_BASE64_2" "work_dir/signed_2.ipa" "Sabit Sertifika 2"
+          fi
+
+          if [ "$SIGN_CUSTOM" = "true" ]; then
+            sign_ipa_with_cert "$CUSTOM_P12_B64" "$CUSTOM_P12_PASS" "$CUSTOM_PROV_B64" "work_dir/signed_custom.ipa" "Ozel Sertifika"
+          else
+            echo "Ozel sertifika girilmedi veya secilmedi; ozel sertifika adimi bypass edildi."
+          fi
+
+      - name: Clean App-Specific Old Assets, Publish OTA and Build Pages Portal
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_SLUG: ${{ env.APP_SLUG }}
+          SIGN_1: ${{ env.SIGN_1 }}
+          SIGN_2: ${{ env.SIGN_2 }}
+          SIGN_CUSTOM: ${{ env.SIGN_CUSTOM }}
+          SIGN_TARGET: ${{ env.SIGN_TARGET }}
+          FBP_ENABLED: ${{ env.INJECT_FBP }}
+          ZX_ENABLED: ${{ env.INJECT_ZX }}
+        run: |
+          set -euo pipefail
+
+          ASSET_TAG="ota-assets"
+          mkdir -p site_portal
+
+          cat <<'PYEOF' > make_manifest.py
+          import html
+          import plistlib
+          import sys
+          import zipfile
+
+          ipa_path = sys.argv[1]
+          ipa_url = sys.argv[2]
+          manifest_out = sys.argv[3]
+          label = sys.argv[4]
+
+          with zipfile.ZipFile(ipa_path, "r") as zf:
+              info_members = [
+                  n for n in zf.namelist()
+                  if n.startswith("Payload/") and n.endswith(".app/Info.plist") and n.count("/") == 2
+              ]
+              if not info_members:
+                  raise RuntimeError(f"Info.plist bulunamadi: {ipa_path}")
+              info_data = plistlib.loads(zf.read(info_members[0]))
+
+          bundle_id = str(info_data.get("CFBundleIdentifier") or "com.apple.dt.Xcode").strip()
+          bundle_version = str(info_data.get("CFBundleShortVersionString") or info_data.get("CFBundleVersion") or "1.0").strip()
+          app_name = str(info_data.get("CFBundleDisplayName") or info_data.get("CFBundleName") or "App").strip()
+          title_text = f"{app_name} ({label})"
+
+          plist_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>items</key>
+            <array>
+              <dict>
+                <key>assets</key>
+                <array>
+                  <dict>
+                    <key>kind</key>
+                    <string>software-package</string>
+                    <key>url</key>
+                    <string>{html.escape(ipa_url, quote=True)}</string>
+                  </dict>
+                </array>
+                <key>metadata</key>
+                <dict>
+                  <key>bundle-identifier</key>
+                  <string>{html.escape(bundle_id, quote=True)}</string>
+                  <key>bundle-version</key>
+                  <string>{html.escape(bundle_version, quote=True)}</string>
+                  <key>kind</key>
+                  <string>software</string>
+                  <key>title</key>
+                  <string>{html.escape(title_text, quote=True)}</string>
+                </dict>
+              </dict>
+            </array>
+          </dict>
+          </plist>
+          """
+
+          with open(manifest_out, "w", encoding="utf-8") as f:
+              f.write(plist_xml)
+
+          print(f"{manifest_out}|{bundle_id}|{bundle_version}|{app_name}")
+          PYEOF
+
+          append_entry() {
+            python3 - "$1" "$2" "$3" "$4" "$5" "$6" "$7" <<'PY'
+          import json, sys
+          entry = {
+              "slug": sys.argv[1],
+              "app_name": sys.argv[2],
+              "device": sys.argv[3],
+              "bundle_id": sys.argv[4],
+              "version": sys.argv[5],
+              "ota_url": sys.argv[6],
+              "updated_at": sys.argv[7],
+          }
+          print(json.dumps(entry))
+          PY
+          }
+
+          ASSETS_TO_UPLOAD=()
+          NEW_ENTRIES_FILE="$RUNNER_TEMP/new_entries.jsonl"
+          > "$NEW_ENTRIES_FILE"
+          SUMMARY_LINES=()
+          NOW_UTC="$(date -u +'%Y-%m-%d %H:%M UTC')"
+
+          if [ "$SIGN_1" = "true" ]; then
+            test -s work_dir/signed_1.ipa
+            IPA_FILE_1="${APP_SLUG}_device1.ipa"
+            MAN_FILE_1="manifest_${APP_SLUG}_device1.plist"
+            cp work_dir/signed_1.ipa "$IPA_FILE_1"
+            IPA_URL_1="https://github.com/${GITHUB_REPOSITORY}/releases/download/${ASSET_TAG}/${IPA_FILE_1}"
+            MAN_URL_1="https://github.com/${GITHUB_REPOSITORY}/releases/download/${ASSET_TAG}/${MAN_FILE_1}"
+            OTA_LINK_1="itms-services://?action=download-manifest&url=${MAN_URL_1}"
+            META_1="$(python3 make_manifest.py work_dir/signed_1.ipa "$IPA_URL_1" "$MAN_FILE_1" "1. Cihaz")"
+            BID_1="$(printf '%s' "$META_1" | cut -d'|' -f2)"
+            VER_1="$(printf '%s' "$META_1" | cut -d'|' -f3)"
+            NAME_1="$(printf '%s' "$META_1" | cut -d'|' -f4)"
+            ASSETS_TO_UPLOAD+=("$IPA_FILE_1" "$MAN_FILE_1")
+            SUMMARY_LINES+=("- **${NAME_1} (1. Cihaz):** \`${OTA_LINK_1}\`")
+            append_entry "$APP_SLUG" "$NAME_1" "1. Cihaz" "$BID_1" "$VER_1" "$OTA_LINK_1" "$NOW_UTC" >> "$NEW_ENTRIES_FILE"
+          fi
+
+          if [ "$SIGN_2" = "true" ]; then
+            test -s work_dir/signed_2.ipa
+            IPA_FILE_2="${APP_SLUG}_device2.ipa"
+            MAN_FILE_2="manifest_${APP_SLUG}_device2.plist"
+            cp work_dir/signed_2.ipa "$IPA_FILE_2"
+            IPA_URL_2="https://github.com/${GITHUB_REPOSITORY}/releases/download/${ASSET_TAG}/${IPA_FILE_2}"
+            MAN_URL_2="https://github.com/${GITHUB_REPOSITORY}/releases/download/${ASSET_TAG}/${MAN_FILE_2}"
+            OTA_LINK_2="itms-services://?action=download-manifest&url=${MAN_URL_2}"
+            META_2="$(python3 make_manifest.py work_dir/signed_2.ipa "$IPA_URL_2" "$MAN_FILE_2" "2. Cihaz")"
+            BID_2="$(printf '%s' "$META_2" | cut -d'|' -f2)"
+            VER_2="$(printf '%s' "$META_2" | cut -d'|' -f3)"
+            NAME_2="$(printf '%s' "$META_2" | cut -d'|' -f4)"
+            ASSETS_TO_UPLOAD+=("$IPA_FILE_2" "$MAN_FILE_2")
+            SUMMARY_LINES+=("- **${NAME_2} (2. Cihaz):** \`${OTA_LINK_2}\`")
+            append_entry "$APP_SLUG" "$NAME_2" "2. Cihaz" "$BID_2" "$VER_2" "$OTA_LINK_2" "$NOW_UTC" >> "$NEW_ENTRIES_FILE"
+          fi
+
+          if [ "$SIGN_CUSTOM" = "true" ]; then
+            test -s work_dir/signed_custom.ipa
+            IPA_FILE_C="${APP_SLUG}_custom.ipa"
+            MAN_FILE_C="manifest_${APP_SLUG}_custom.plist"
+            cp work_dir/signed_custom.ipa "$IPA_FILE_C"
+            IPA_URL_C="https://github.com/${GITHUB_REPOSITORY}/releases/download/${ASSET_TAG}/${IPA_FILE_C}"
+            MAN_URL_C="https://github.com/${GITHUB_REPOSITORY}/releases/download/${ASSET_TAG}/${MAN_FILE_C}"
+            OTA_LINK_C="itms-services://?action=download-manifest&url=${MAN_URL_C}"
+            META_C="$(python3 make_manifest.py work_dir/signed_custom.ipa "$IPA_URL_C" "$MAN_FILE_C" "Ozel Sertifika")"
+            BID_C="$(printf '%s' "$META_C" | cut -d'|' -f2)"
+            VER_C="$(printf '%s' "$META_C" | cut -d'|' -f3)"
+            NAME_C="$(printf '%s' "$META_C" | cut -d'|' -f4)"
+            ASSETS_TO_UPLOAD+=("$IPA_FILE_C" "$MAN_FILE_C")
+            SUMMARY_LINES+=("- **${NAME_C} (Ozel Sertifika):** \`${OTA_LINK_C}\`")
+            append_entry "$APP_SLUG" "$NAME_C" "Ozel Sertifika" "$BID_C" "$VER_C" "$OTA_LINK_C" "$NOW_UTC" >> "$NEW_ENTRIES_FILE"
+          fi
+
+          if [ "${#ASSETS_TO_UPLOAD[@]}" -eq 0 ]; then
+            echo "::error::Yuklenecek OTA varligi olusmadi!"
+            exit 1
+          fi
+
+          if gh release view "$ASSET_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            OLD_APP_ASSETS="$(gh release view "$ASSET_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq ".assets[].name" \
+              | grep -E "^(${APP_SLUG}_|manifest_${APP_SLUG}_)" || true)"
+            for old_a in $OLD_APP_ASSETS; do
+              echo "Eski ${APP_SLUG} asset siliniyor: $old_a"
+              gh release delete-asset "$ASSET_TAG" "$old_a" --repo "$GITHUB_REPOSITORY" --yes || true
+            done
+          else
+            gh release create "$ASSET_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "OTA Signed Assets" \
+              --notes "Public HTTPS assets for OTA manifests"
+          fi
+
+          PORTAL_JSON_OLD="$RUNNER_TEMP/portal_old.json"
+          if ! gh release download "$ASSET_TAG" --repo "$GITHUB_REPOSITORY" --pattern "portal.json" --output "$PORTAL_JSON_OLD" >/dev/null 2>&1; then
+            echo "[]" > "$PORTAL_JSON_OLD"
+          fi
+
+          PORTAL_JSON_NEW="portal.json"
+          python3 - "$PORTAL_JSON_OLD" "$NEW_ENTRIES_FILE" "$PORTAL_JSON_NEW" <<'PY'
+          import json, sys
+
+          old_path, new_jsonl_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          try:
+              with open(old_path, "r", encoding="utf-8") as f:
+                  items = json.load(f)
+              if not isinstance(items, list):
+                  items = []
+          except Exception:
+              items = []
+
+          new_items = []
+          with open(new_jsonl_path, "r", encoding="utf-8") as f:
+              for line in f:
+                  line = line.strip()
+                  if line:
+                      new_items.append(json.loads(line))
+
+          by_key = {}
+          for item in items:
+              by_key[f"{item.get('slug')}::{item.get('device')}"] = item
+          for item in new_items:
+              by_key[f"{item.get('slug')}::{item.get('device')}"] = item
+
+          merged = sorted(by_key.values(), key=lambda x: (x.get("slug", ""), x.get("device", "")))
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(merged, f, indent=2, ensure_ascii=False)
+          PY
+
+          ASSETS_TO_UPLOAD+=("$PORTAL_JSON_NEW")
+          gh release upload "$ASSET_TAG" "${ASSETS_TO_UPLOAD[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+
+          OLD_DRAFTS="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,isDraft \
+            --jq '.[] | select(.isDraft == true and (.tagName | startswith("ota-draft-"))) | .tagName' || true)"
+          for d_tag in $OLD_DRAFTS; do
+            echo "Eski taslak siliniyor: $d_tag"
+            gh release delete "$d_tag" --repo "$GITHUB_REPOSITORY" --yes || true
+          done
+
+          NOTES_FILE="$RUNNER_TEMP/ota_draft_notes.md"
+          {
+            echo "### 📱 ${APP_SLUG} — Güncel OTA Bağlantıları (${SIGN_TARGET})"
+            echo ""
+            printf '%s\n' "${SUMMARY_LINES[@]}"
+            echo ""
+            echo "- **FBPNotifyBridge.dylib:** \`${FBP_ENABLED}\`"
+            echo "- **zxPluginsInject (ipapatch):** \`${ZX_ENABLED}\`"
+            if [ -s "$RUNNER_TEMP/cert_warnings.txt" ]; then
+              echo ""
+              cat "$RUNNER_TEMP/cert_warnings.txt"
+            fi
+          } > "$NOTES_FILE"
+
+          gh release create "ota-draft-latest" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --title "Latest OTA Links (${APP_SLUG})" \
+            --notes-file "$NOTES_FILE"
+
+          python3 - "$PORTAL_JSON_NEW" "site_portal/index.html" "$GITHUB_REPOSITORY" <<'PY'
+          import html, json, sys
+
+          json_path, out_html, repo_name = sys.argv[1], sys.argv[2], sys.argv[3]
+          with open(json_path, "r", encoding="utf-8") as f:
+              entries = json.load(f)
+
+          cards_html = []
+          for e in entries:
+              app_name = html.escape(str(e.get("app_name", e.get("slug", "App"))))
+              slug = html.escape(str(e.get("slug", "")))
+              device = html.escape(str(e.get("device", "")))
+              ver = html.escape(str(e.get("version", "")))
+              bid = html.escape(str(e.get("bundle_id", "")))
+              updated = html.escape(str(e.get("updated_at", "")))
+              safe_href = html.escape(str(e.get("ota_url", "")), quote=True)
+
+              cards_html.append(f"""
+                <div class="card">
+                  <div class="top">
+                    <div>
+                      <div class="title">{app_name} <span class="badge">{device}</span></div>
+                      <div class="meta">{bid} • v{ver}</div>
+                    </div>
+                    <a class="btn" href="{safe_href}">Yükle</a>
+                  </div>
+                  <div class="time">Uygulama: {slug} • Güncelleme: {updated}</div>
+                </div>
+              """)
+
+          cards_block = "\n".join(cards_html) if cards_html else '<p class="empty">Henüz yayınlanmış OTA uygulaması yok.</p>'
+
+          page_html = f"""<!DOCTYPE html>
+          <html lang="tr">
+          <head>
+            <meta charset="UTF-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+            <title>iOS OTA Kurulum Portalı</title>
+            <style>
+              :root {{
+                --bg: #0f1117;
+                --card: #181b24;
+                --border: #282d3d;
+                --text: #eef1f8;
+                --muted: #9aa3b8;
+                --accent: #4f7cff;
+                --accent-hover: #3b66e6;
+              }}
+              * {{ box-sizing: border-box; }}
+              body {{
+                margin: 0;
+                padding: 24px 16px 48px;
+                font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+                background: var(--bg);
+                color: var(--text);
+              }}
+              .wrap {{ max-width: 680px; margin: 0 auto; }}
+              h1 {{ font-size: 1.4rem; margin: 0 0 6px; }}
+              .sub {{ color: var(--muted); font-size: 0.9rem; margin: 0 0 20px; }}
+              .card {{
+                background: var(--card);
+                border: 1px solid var(--border);
+                border-radius: 14px;
+                padding: 14px 16px;
+                margin-bottom: 12px;
+              }}
+              .top {{
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 12px;
+              }}
+              .title {{ font-weight: 600; font-size: 1.02rem; }}
+              .badge {{
+                display: inline-block;
+                font-size: 0.75rem;
+                padding: 2px 8px;
+                border-radius: 999px;
+                background: rgba(79, 124, 255, 0.16);
+                color: #8fb0ff;
+                margin-left: 6px;
+                vertical-align: middle;
+              }}
+              .meta {{ color: var(--muted); font-size: 0.82rem; margin-top: 4px; }}
+              .time {{ color: var(--muted); font-size: 0.76rem; margin-top: 10px; }}
+              .btn {{
+                text-decoration: none;
+                background: var(--accent);
+                color: #fff;
+                font-weight: 600;
+                font-size: 0.9rem;
+                padding: 10px 16px;
+                border-radius: 10px;
+                white-space: nowrap;
+              }}
+              .btn:active {{ background: var(--accent-hover); }}
+              .empty {{ color: var(--muted); }}
+            </style>
+          </head>
+          <body>
+            <div class="wrap">
+              <h1>📱 iOS OTA Kurulum Portalı</h1>
+              <p class="sub">{html.escape(repo_name)} • Safari üzerinden tek dokunuşla kurulum</p>
+              {cards_block}
+            </div>
+          </body>
+          </html>
+          """
+
+          with open(out_html, "w", encoding="utf-8") as f:
+              f.write(page_html)
+          PY
+
+          {
+            echo "### 🚀 OTA & Pages Portal Güncellendi (${APP_SLUG})"
+            echo ""
+            printf '%s\n' "${SUMMARY_LINES[@]}"
+            if [ -s "$RUNNER_TEMP/cert_warnings.txt" ]; then
+              echo ""
+              cat "$RUNNER_TEMP/cert_warnings.txt"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Pages Artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site_portal
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
