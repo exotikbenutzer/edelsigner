@@ -561,6 +561,14 @@ jobs:
         run: |
           set -euo pipefail
 
+          if ! python3 -c "import lief" 2>/dev/null; then
+            if command -v pipx >/dev/null 2>&1; then
+              pipx inject --system-site-packages lief 2>/dev/null || pip install --break-system-packages -q lief
+            else
+              pip install --break-system-packages -q lief
+            fi
+          fi
+
           curl -fsSL "$DYLIB_URL" -o FBPNotifyBridge.dylib
           test -s FBPNotifyBridge.dylib
           file FBPNotifyBridge.dylib | grep -qi "Mach-O"
@@ -575,89 +583,75 @@ jobs:
             exit 1
           fi
 
-          patch_bundle() {
+          inject_lief() {
             local bundle="$1"
             local plist="$bundle/Info.plist"
             local exec_name=""
             local bin_path=""
 
-            if [ -f "$plist" ] && command -v python3 >/dev/null 2>&1; then
+            if [ -f "$plist" ]; then
               exec_name="$(python3 -c '
               import plistlib, sys
               with open(sys.argv[1], "rb") as f:
                   d = plistlib.load(f)
               print(d.get("CFBundleExecutable", ""))
               ' "$plist" 2>/dev/null || true)"
-            fi
-
-            if [ -n "$exec_name" ] && [ -f "$bundle/$exec_name" ]; then
-              bin_path="$bundle/$exec_name"
-            else
-              local base
-              base="$(basename "$bundle")"
-              base="${base%.*}"
-              [ -f "$bundle/$base" ] && bin_path="$bundle/$base"
-            fi
-
-            [ -n "$bin_path" ] || return 0
-            file "$bin_path" | grep -qi "Mach-O" || return 0
-
-            # Dylib'i bundle içine koy (extension'ın kendi dizininde olması @loader_path için şart)
-            cp -f FBPNotifyBridge.dylib "$bundle/FBPNotifyBridge.dylib"
-
-            # Zaten yüklü değilse LC_LOAD_DYLIB ekle
-            if command -v otool >/dev/null 2>&1 && otool -L "$bin_path" 2>/dev/null | grep -q "FBPNotifyBridge.dylib"; then
-              echo "Zaten ekli: $bin_path"
-              return 0
-            fi
-
-            if command -v insert_dylib >/dev/null 2>&1; then
-              insert_dylib --inplace --weak --no-strip-codesig \
-                "@loader_path/FBPNotifyBridge.dylib" "$bin_path"
-            elif command -v optool >/dev/null 2>&1; then
-              optool install -c load -p "@loader_path/FBPNotifyBridge.dylib" -t "$bin_path"
-            elif command -v ipapatch >/dev/null 2>&1; then
-              # Son çare: tek binary için geçici paketle
-              local tmp_ipa="/tmp/fbp_single.ipa"
-              local tmp_dir="/tmp/fbp_single_dir"
-              rm -rf "$tmp_dir" "$tmp_ipa"
-              mkdir -p "$tmp_dir/Payload"
-              cp -R "$APP_DIR" "$tmp_dir/Payload/"
-              (cd "$tmp_dir" && zip -qr "$tmp_ipa" Payload)
-              ipapatch --input "$tmp_ipa" --output "$tmp_ipa.out" --dylib FBPNotifyBridge.dylib --noconfirm
-              unzip -qo "$tmp_ipa.out" -d "/tmp/fbp_patched_out"
-              local patched_app
-              patched_app="$(find /tmp/fbp_patched_out/Payload -maxdepth 1 -name '*.app' | head -n 1)"
-              # Yalnızca bu bundle'ın binary'sini geri al
-              local rel="${bundle#"$APP_DIR"}"
-              if [ -n "$rel" ] && [ -f "$patched_app$rel/$exec_name" ]; then
-                cp -f "$patched_app$rel/$exec_name" "$bin_path"
-              elif [ -z "$rel" ] && [ -f "$patched_app/$exec_name" ]; then
-                cp -f "$patched_app/$exec_name" "$bin_path"
-              fi
-              rm -rf "$tmp_dir" "$tmp_ipa" "$tmp_ipa.out" /tmp/fbp_patched_out
-            else
-              echo "::error::$bin_path icin LC_LOAD_DYLIB ekleyecek arac bulunamadi!"
-              exit 1
-            fi
-          }
-
-          # Ana uygulama
-          patch_bundle "$APP_DIR"
-
-          # Tüm extension'lar (PlugIns ve iç içe .appex dahil)
-          while IFS= read -r -d '' ext; do
-            patch_bundle "$ext"
-          done < <(find "$APP_DIR" -name '*.appex' -type d -print0)
-
-          rm -f work_dir/current.ipa
-          (cd fbp_extract && zip -qry ../work_dir/current.ipa Payload)
-
-          test -s work_dir/current.ipa
-          unzip -tq work_dir/current.ipa >/dev/null
-          rm -rf fbp_extract FBPNotifyBridge.dylib
-          echo "FBPNotifyBridge.dylib ana uygulama ve tum extensionlara enjekte edildi."
-
+                          fi
+              
+                          if [ -n "$exec_name" ] && [ -f "$bundle/$exec_name" ]; then
+                            bin_path="$bundle/$exec_name"
+                          else
+                            local base
+                            base="$(basename "$bundle")"
+                            base="${base%.*}"
+                            [ -f "$bundle/$base" ] && bin_path="$bundle/$base"
+                          fi
+              
+                          [ -n "$bin_path" ] || return 0
+                          file "$bin_path" | grep -qi "Mach-O" || return 0
+              
+                          cp -f FBPNotifyBridge.dylib "$bundle/FBPNotifyBridge.dylib"
+              
+                          python3 - <<'PY' "$bin_path"
+              import sys, lief
+              
+              path = sys.argv[1]
+              target = "@loader_path/FBPNotifyBridge.dylib"
+              fat = lief.MachO.parse(path)
+              
+              for binary in fat:
+                  existing = {lib.name for lib in binary.libraries}
+                  if target in existing:
+                      continue
+                  binary.add_library(target)
+              
+              config = lief.MachO.Builder.config_t()
+              config.linkedit = True
+              fat.write(path, config)
+              PY
+              
+                          python3 - <<'PY' "$bin_path"
+              import sys, lief
+              fat = lief.MachO.parse(sys.argv[1])
+              libs = [lib.name for b in fat for lib in b.libraries]
+              assert any("FBPNotifyBridge.dylib" in x for x in libs), f"Eksik: {sys.argv[1]}"
+              print(f"OK: {sys.argv[1]}")
+              PY
+                        }
+              
+                        inject_lief "$APP_DIR"
+              
+                        while IFS= read -r -d '' ext; do
+                          inject_lief "$ext"
+                        done < <(find "$APP_DIR" -name '*.appex' -type d -print0)
+              
+                        rm -f work_dir/current.ipa
+                        (cd fbp_extract && zip -qry ../work_dir/current.ipa Payload)
+              
+                        test -s work_dir/current.ipa
+                        unzip -tq work_dir/current.ipa >/dev/null
+                        rm -rf fbp_extract FBPNotifyBridge.dylib
+                        echo "FBPNotifyBridge.dylib ana uygulama ve tum extensionlara enjekte edildi."
 
       - name: Inject Custom .deb / .dylib via cyan (Optional)
         if: ${{ env.CUSTOM_DEB_URLS != '' || env.CUSTOM_DYLIB_URLS != '' }}
