@@ -575,31 +575,89 @@ jobs:
             exit 1
           fi
 
-          cp FBPNotifyBridge.dylib "$APP_DIR/FBPNotifyBridge.dylib"
+          patch_bundle() {
+            local bundle="$1"
+            local plist="$bundle/Info.plist"
+            local exec_name=""
+            local bin_path=""
 
-          if [ -d "$APP_DIR/PlugIns" ]; then
-            for ext in "$APP_DIR"/PlugIns/*.appex; do
-              [ -d "$ext" ] || continue
-              cp FBPNotifyBridge.dylib "$ext/FBPNotifyBridge.dylib"
-            done
-          fi
+            if [ -f "$plist" ] && command -v python3 >/dev/null 2>&1; then
+              exec_name="$(python3 -c '
+import plistlib, sys
+with open(sys.argv[1], "rb") as f:
+    d = plistlib.load(f)
+print(d.get("CFBundleExecutable", ""))
+' "$plist" 2>/dev/null || true)"
+            fi
 
-          if command -v ipapatch >/dev/null 2>&1; then
-            (cd fbp_extract && zip -qr ../fbp_staged.ipa Payload)
-            ipapatch \
-              --input fbp_staged.ipa \
-              --output work_dir/current.ipa \
-              --dylib FBPNotifyBridge.dylib \
-              --noconfirm
-            rm -f fbp_staged.ipa
-          else
-            (cd fbp_extract && zip -qr ../work_dir/current.ipa Payload)
-          fi
+            if [ -n "$exec_name" ] && [ -f "$bundle/$exec_name" ]; then
+              bin_path="$bundle/$exec_name"
+            else
+              local base
+              base="$(basename "$bundle")"
+              base="${base%.*}"
+              [ -f "$bundle/$base" ] && bin_path="$bundle/$base"
+            fi
+
+            [ -n "$bin_path" ] || return 0
+            file "$bin_path" | grep -qi "Mach-O" || return 0
+
+            # Dylib'i bundle içine koy (extension'ın kendi dizininde olması @loader_path için şart)
+            cp -f FBPNotifyBridge.dylib "$bundle/FBPNotifyBridge.dylib"
+
+            # Zaten yüklü değilse LC_LOAD_DYLIB ekle
+            if command -v otool >/dev/null 2>&1 && otool -L "$bin_path" 2>/dev/null | grep -q "FBPNotifyBridge.dylib"; then
+              echo "Zaten ekli: $bin_path"
+              return 0
+            fi
+
+            if command -v insert_dylib >/dev/null 2>&1; then
+              insert_dylib --inplace --weak --no-strip-codesig \
+                "@loader_path/FBPNotifyBridge.dylib" "$bin_path"
+            elif command -v optool >/dev/null 2>&1; then
+              optool install -c load -p "@loader_path/FBPNotifyBridge.dylib" -t "$bin_path"
+            elif command -v ipapatch >/dev/null 2>&1; then
+              # Son çare: tek binary için geçici paketle
+              local tmp_ipa="/tmp/fbp_single.ipa"
+              local tmp_dir="/tmp/fbp_single_dir"
+              rm -rf "$tmp_dir" "$tmp_ipa"
+              mkdir -p "$tmp_dir/Payload"
+              cp -R "$APP_DIR" "$tmp_dir/Payload/"
+              (cd "$tmp_dir" && zip -qr "$tmp_ipa" Payload)
+              ipapatch --input "$tmp_ipa" --output "$tmp_ipa.out" --dylib FBPNotifyBridge.dylib --noconfirm
+              unzip -qo "$tmp_ipa.out" -d "/tmp/fbp_patched_out"
+              local patched_app
+              patched_app="$(find /tmp/fbp_patched_out/Payload -maxdepth 1 -name '*.app' | head -n 1)"
+              # Yalnızca bu bundle'ın binary'sini geri al
+              local rel="${bundle#"$APP_DIR"}"
+              if [ -n "$rel" ] && [ -f "$patched_app$rel/$exec_name" ]; then
+                cp -f "$patched_app$rel/$exec_name" "$bin_path"
+              elif [ -z "$rel" ] && [ -f "$patched_app/$exec_name" ]; then
+                cp -f "$patched_app/$exec_name" "$bin_path"
+              fi
+              rm -rf "$tmp_dir" "$tmp_ipa" "$tmp_ipa.out" /tmp/fbp_patched_out
+            else
+              echo "::error::$bin_path icin LC_LOAD_DYLIB ekleyecek arac bulunamadi!"
+              exit 1
+            fi
+          }
+
+          # Ana uygulama
+          patch_bundle "$APP_DIR"
+
+          # Tüm extension'lar (PlugIns ve iç içe .appex dahil)
+          while IFS= read -r -d '' ext; do
+            patch_bundle "$ext"
+          done < <(find "$APP_DIR" -name '*.appex' -type d -print0)
+
+          rm -f work_dir/current.ipa
+          (cd fbp_extract && zip -qry ../work_dir/current.ipa Payload)
 
           test -s work_dir/current.ipa
           unzip -tq work_dir/current.ipa >/dev/null
           rm -rf fbp_extract FBPNotifyBridge.dylib
-          echo "FBPNotifyBridge.dylib enjeksiyonu tamamlandi."
+          echo "FBPNotifyBridge.dylib ana uygulama ve tum extensionlara enjekte edildi."
+
 
       - name: Inject Custom .deb / .dylib via cyan (Optional)
         if: ${{ env.CUSTOM_DEB_URLS != '' || env.CUSTOM_DYLIB_URLS != '' }}
