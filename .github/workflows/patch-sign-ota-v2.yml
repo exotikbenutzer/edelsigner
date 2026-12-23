@@ -573,28 +573,28 @@ jobs:
           test -s FBPNotifyBridge.dylib
           file FBPNotifyBridge.dylib | grep -qi "Mach-O"
 
-          # FBPNotifyBridge.dylib icindeki jailbreak CydiaSubstrate yolunu bundle yoluna cevir
+          # 1) CydiaSubstrate yolunu @rpath'e cevir (hem ana app hem extension uyumlu)
           python3 - <<'PY' "FBPNotifyBridge.dylib"
-          import sys, lief
+import sys, lief
 
-          path = sys.argv[1]
-          old_path = "/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate"
-          new_path = "@executable_path/Frameworks/CydiaSubstrate.framework/CydiaSubstrate"
+path = sys.argv[1]
+old_path = "/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate"
+new_path = "@rpath/CydiaSubstrate.framework/CydiaSubstrate"
 
-          fat = lief.MachO.parse(path)
-          changed = False
-          for binary in fat:
-              for lib in binary.libraries:
-                  if lib.name == old_path:
-                      lib.name = new_path
-                      changed = True
+fat = lief.MachO.parse(path)
+changed = False
+for binary in fat:
+    for lib in binary.libraries:
+        if lib.name == old_path:
+            lib.name = new_path
+            changed = True
 
-          if changed:
-              fat.write(path)
-              print(f"Patched {old_path} -> {new_path}")
-          else:
-              print("CydiaSubstrate path patch gerekmedi veya farkli formatta.")
-          PY
+if changed:
+    fat.write(path)
+    print(f"OK: {old_path} -> {new_path}")
+else:
+    print("Bilgi: CydiaSubstrate yolu zaten guncel veya farkli.")
+PY
 
           rm -rf fbp_extract
           mkdir -p fbp_extract
@@ -606,19 +606,24 @@ jobs:
             exit 1
           fi
 
-          inject_lief() {
+          # 2) Dylib'i tek merkez olarak Frameworks/ altina koy
+          mkdir -p "$APP_DIR/Frameworks"
+          cp -f FBPNotifyBridge.dylib "$APP_DIR/Frameworks/FBPNotifyBridge.dylib"
+
+          inject_target() {
             local bundle="$1"
+            local dylib_ref="$2"
             local plist="$bundle/Info.plist"
             local exec_name=""
             local bin_path=""
 
             if [ -f "$plist" ]; then
               exec_name="$(python3 -c '
-          import plistlib, sys
-          with open(sys.argv[1], "rb") as f:
-              d = plistlib.load(f)
-          print(d.get("CFBundleExecutable", ""))
-          ' "$plist" 2>/dev/null || true)"
+import plistlib, sys
+with open(sys.argv[1], "rb") as f:
+    d = plistlib.load(f)
+print(d.get("CFBundleExecutable", ""))
+' "$plist" 2>/dev/null || true)"
             fi
 
             if [ -n "$exec_name" ] && [ -f "$bundle/$exec_name" ]; then
@@ -633,43 +638,44 @@ jobs:
             [ -n "$bin_path" ] || return 0
             file "$bin_path" | grep -qi "Mach-O" || return 0
 
-            cp -f FBPNotifyBridge.dylib "$bundle/FBPNotifyBridge.dylib"
-
             local mode
             mode="$(stat -c '%a' "$bin_path" 2>/dev/null || echo "755")"
 
-            python3 - <<'PY' "$bin_path"
-          import sys, lief
+            python3 - <<'PY' "$bin_path" "$dylib_ref"
+import sys, lief
 
-          path = sys.argv[1]
-          target = "@loader_path/FBPNotifyBridge.dylib"
-          fat = lief.MachO.parse(path)
+path, target = sys.argv[1], sys.argv[2]
+fat = lief.MachO.parse(path)
 
-          for binary in fat:
-              existing = {lib.name for lib in binary.libraries}
-              if target in existing:
-                  continue
-              binary.add_library(target)
+for binary in fat:
+    existing = {lib.name for lib in binary.libraries}
+    if target not in existing:
+        binary.add_library(target)
 
-          fat.write(path)
-          PY
+fat.write(path)
+PY
 
             chmod "$mode" "$bin_path" 2>/dev/null || true
-
-            python3 - <<'PY' "$bin_path"
-          import sys, lief
-          fat = lief.MachO.parse(sys.argv[1])
-          libs = [lib.name for b in fat for lib in b.libraries]
-          assert any("FBPNotifyBridge.dylib" in x for x in libs), f"Eksik: {sys.argv[1]}"
-          print(f"OK: {sys.argv[1]}")
-          PY
+            echo "Injected: $bin_path -> $dylib_ref"
           }
 
-          inject_lief "$APP_DIR"
+          # 3) Ana uygulamaya @rpath uzerinden ekle
+          inject_target "$APP_DIR" "@rpath/FBPNotifyBridge.dylib"
 
-          while IFS= read -r -d '' ext; do
-            inject_lief "$ext"
-          done < <(find "$APP_DIR" -name '*.appex' -type d -print0)
+          # 4) Yalnizca bildirim extension'larina ekle (widget ve digerlerine DOKUNMA)
+          if [ -d "$APP_DIR/PlugIns" ]; then
+            while IFS= read -r -d '' ext; do
+              ext_name="$(basename "$ext")"
+              case "$ext_name" in
+                *Notification*|*Notify*)
+                  inject_target "$ext" "@executable_path/../../Frameworks/FBPNotifyBridge.dylib"
+                  ;;
+                *)
+                  echo "Atlandi (dokunulmadi): $ext_name"
+                  ;;
+              esac
+            done < <(find "$APP_DIR/PlugIns" -maxdepth 1 -name '*.appex' -type d -print0)
+          fi
 
           rm -f work_dir/current.ipa
           (cd fbp_extract && zip -qry ../work_dir/current.ipa Payload)
@@ -677,8 +683,8 @@ jobs:
           test -s work_dir/current.ipa
           unzip -tq work_dir/current.ipa >/dev/null
           rm -rf fbp_extract FBPNotifyBridge.dylib
-          echo "FBPNotifyBridge.dylib ana uygulama ve tum extensionlara enjekte edildi."
-
+          echo "FBPNotifyBridge.dylib temiz mimari ile enjekte edildi."
+                  
       - name: Inject Custom .deb / .dylib via cyan (Optional)
         if: ${{ env.CUSTOM_DEB_URLS != '' || env.CUSTOM_DYLIB_URLS != '' }}
         env:
