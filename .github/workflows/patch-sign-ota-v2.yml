@@ -557,7 +557,7 @@ jobs:
       - name: Inject FBPNotifyBridge.dylib (Optional)
         if: ${{ env.INJECT_FBP == 'true' }}
         env:
-          DYLIB_URL: https://github.com/shajon-dev/Facebook-Plus/releases/download/v1.1.3/FBPNotifyBridge.dylib
+          DYLIB_URL: https://github.com/shajon-dev/Facebook-Plus/releases/download/v1.1.4/FBPNotifyBridge.dylib
         run: |
           set -euo pipefail
 
