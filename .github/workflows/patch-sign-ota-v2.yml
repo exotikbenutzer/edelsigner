@@ -575,38 +575,38 @@ jobs:
 
           # 1) Dylib install_name ve CydiaSubstrate referansini normalize et
           python3 - <<'PY' "FBPNotifyBridge.dylib"
-import sys, lief
+          import sys, lief
 
-path = sys.argv[1]
-fat = lief.MachO.parse(path)
-changed = False
+          path = sys.argv[1]
+          fat = lief.MachO.parse(path)
+          changed = False
 
-for binary in fat:
-    for cmd in binary.commands:
-        if isinstance(cmd, lief.MachO.DylibCommand):
-            name = getattr(cmd, "name", "")
-            if name.endswith("/FBPNotifyBridge.dylib") or name == "FBPNotifyBridge.dylib":
-                if name != "@loader_path/FBPNotifyBridge.dylib":
-                    try:
-                        cmd.name = "@loader_path/FBPNotifyBridge.dylib"
-                        changed = True
-                    except Exception as e:
-                        print(f"Uyari (install_name degismedi): {e}")
-    for lib in binary.libraries:
-        if lib.name == "/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate":
-            try:
-                lib.name = "@rpath/CydiaSubstrate.framework/CydiaSubstrate"
-                changed = True
-            except Exception as e:
-                print(f"Uyari (CydiaSubstrate yolu degismedi): {e}")
+          for binary in fat:
+              for cmd in binary.commands:
+                  if isinstance(cmd, lief.MachO.DylibCommand):
+                      name = getattr(cmd, "name", "")
+                      if name.endswith("/FBPNotifyBridge.dylib") or name == "FBPNotifyBridge.dylib":
+                          if name != "@loader_path/FBPNotifyBridge.dylib":
+                              try:
+                                  cmd.name = "@loader_path/FBPNotifyBridge.dylib"
+                                  changed = True
+                              except Exception as e:
+                                  print(f"Uyari (install_name degismedi): {e}")
+              for lib in binary.libraries:
+                  if lib.name == "/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate":
+                      try:
+                          lib.name = "@rpath/CydiaSubstrate.framework/CydiaSubstrate"
+                          changed = True
+                      except Exception as e:
+                          print(f"Uyari (CydiaSubstrate yolu degismedi): {e}")
 
-if changed:
-    try:
-        fat.write(path)
-        print("Dylib install_name/rpath guncellendi.")
-    except Exception as e:
-        print(f"Uyari (fat.write atlandi): {e}")
-PY
+          if changed:
+              try:
+                  fat.write(path)
+                  print("Dylib install_name/rpath guncellendi.")
+              except Exception as e:
+                  print(f"Uyari (fat.write atlandi): {e}")
+          PY
 
           rm -rf fbp_extract
           mkdir -p fbp_extract
@@ -630,11 +630,11 @@ PY
 
             if [ -f "$plist" ]; then
               exec_name="$(python3 -c '
-import plistlib, sys
-with open(sys.argv[1], "rb") as f:
-    d = plistlib.load(f)
-print(d.get("CFBundleExecutable", ""))
-' "$plist" 2>/dev/null || true)"
+          import plistlib, sys
+          with open(sys.argv[1], "rb") as f:
+              d = plistlib.load(f)
+          print(d.get("CFBundleExecutable", ""))
+          ' "$plist" 2>/dev/null || true)"
             fi
 
             if [ -n "$exec_name" ] && [ -f "$bundle/$exec_name" ]; then
@@ -655,33 +655,33 @@ print(d.get("CFBundleExecutable", ""))
             mode="$(stat -c '%a' "$bin_path" 2>/dev/null || echo "755")"
 
             python3 - <<'PY' "$bin_path" "$is_ext"
-import sys, lief
+          import sys, lief
 
-path, is_ext = sys.argv[1], sys.argv[2] == "1"
-target = "@loader_path/FBPNotifyBridge.dylib"
-rpaths = ["@loader_path/Frameworks", "@executable_path/Frameworks"]
-if is_ext:
-    rpaths.append("@executable_path/../../Frameworks")
+          path, is_ext = sys.argv[1], sys.argv[2] == "1"
+          target = "@loader_path/FBPNotifyBridge.dylib"
+          rpaths = ["@loader_path/Frameworks", "@executable_path/Frameworks"]
+          if is_ext:
+              rpaths.append("@executable_path/../../Frameworks")
 
-fat = lief.MachO.parse(path)
-for binary in fat:
-    existing_libs = {lib.name for lib in binary.libraries}
-    if target not in existing_libs:
-        binary.add_library(target)
+          fat = lief.MachO.parse(path)
+          for binary in fat:
+              existing_libs = {lib.name for lib in binary.libraries}
+              if target not in existing_libs:
+                  binary.add_library(target)
 
-    existing_rpaths = {
-        cmd.path for cmd in binary.commands
-        if isinstance(cmd, lief.MachO.RPathCommand)
-    }
-    for rp in rpaths:
-        if rp not in existing_rpaths:
-            try:
-                binary.add(lief.MachO.RPathCommand(rp))
-            except Exception:
-                pass
+              existing_rpaths = {
+                  cmd.path for cmd in binary.commands
+                  if isinstance(cmd, lief.MachO.RPathCommand)
+              }
+              for rp in rpaths:
+                  if rp not in existing_rpaths:
+                      try:
+                          binary.add(lief.MachO.RPathCommand(rp))
+                      except Exception:
+                          pass
 
-fat.write(path)
-PY
+          fat.write(path)
+          PY
 
             chmod "$mode" "$bin_path" 2>/dev/null || true
             echo "OK (injected + rpath): $bin_path"
