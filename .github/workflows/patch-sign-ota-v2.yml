@@ -575,26 +575,26 @@ jobs:
 
           # FBPNotifyBridge.dylib icindeki jailbreak CydiaSubstrate yolunu bundle yoluna cevir
           python3 - <<'PY' "FBPNotifyBridge.dylib"
-import sys, lief
+          import sys, lief
 
-path = sys.argv[1]
-old_path = "/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate"
-new_path = "@executable_path/Frameworks/CydiaSubstrate.framework/CydiaSubstrate"
+          path = sys.argv[1]
+          old_path = "/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate"
+          new_path = "@executable_path/Frameworks/CydiaSubstrate.framework/CydiaSubstrate"
 
-fat = lief.MachO.parse(path)
-changed = False
-for binary in fat:
-    for lib in binary.libraries:
-        if lib.name == old_path:
-            lib.name = new_path
-            changed = True
+          fat = lief.MachO.parse(path)
+          changed = False
+          for binary in fat:
+              for lib in binary.libraries:
+                  if lib.name == old_path:
+                      lib.name = new_path
+                      changed = True
 
-if changed:
-    fat.write(path)
-    print(f"Patched {old_path} -> {new_path}")
-else:
-    print("CydiaSubstrate path patch gerekmedi veya farkli formatta.")
-PY
+          if changed:
+              fat.write(path)
+              print(f"Patched {old_path} -> {new_path}")
+          else:
+              print("CydiaSubstrate path patch gerekmedi veya farkli formatta.")
+          PY
 
           rm -rf fbp_extract
           mkdir -p fbp_extract
@@ -614,11 +614,11 @@ PY
 
             if [ -f "$plist" ]; then
               exec_name="$(python3 -c '
-import plistlib, sys
-with open(sys.argv[1], "rb") as f:
-    d = plistlib.load(f)
-print(d.get("CFBundleExecutable", ""))
-' "$plist" 2>/dev/null || true)"
+          import plistlib, sys
+          with open(sys.argv[1], "rb") as f:
+              d = plistlib.load(f)
+          print(d.get("CFBundleExecutable", ""))
+          ' "$plist" 2>/dev/null || true)"
             fi
 
             if [ -n "$exec_name" ] && [ -f "$bundle/$exec_name" ]; then
@@ -639,30 +639,30 @@ print(d.get("CFBundleExecutable", ""))
             mode="$(stat -c '%a' "$bin_path" 2>/dev/null || echo "755")"
 
             python3 - <<'PY' "$bin_path"
-import sys, lief
+          import sys, lief
 
-path = sys.argv[1]
-target = "@loader_path/FBPNotifyBridge.dylib"
-fat = lief.MachO.parse(path)
+          path = sys.argv[1]
+          target = "@loader_path/FBPNotifyBridge.dylib"
+          fat = lief.MachO.parse(path)
 
-for binary in fat:
-    existing = {lib.name for lib in binary.libraries}
-    if target in existing:
-        continue
-    binary.add_library(target)
+          for binary in fat:
+              existing = {lib.name for lib in binary.libraries}
+              if target in existing:
+                  continue
+              binary.add_library(target)
 
-fat.write(path)
-PY
+          fat.write(path)
+          PY
 
             chmod "$mode" "$bin_path" 2>/dev/null || true
 
             python3 - <<'PY' "$bin_path"
-import sys, lief
-fat = lief.MachO.parse(sys.argv[1])
-libs = [lib.name for b in fat for lib in b.libraries]
-assert any("FBPNotifyBridge.dylib" in x for x in libs), f"Eksik: {sys.argv[1]}"
-print(f"OK: {sys.argv[1]}")
-PY
+          import sys, lief
+          fat = lief.MachO.parse(sys.argv[1])
+          libs = [lib.name for b in fat for lib in b.libraries]
+          assert any("FBPNotifyBridge.dylib" in x for x in libs), f"Eksik: {sys.argv[1]}"
+          print(f"OK: {sys.argv[1]}")
+          PY
           }
 
           inject_lief "$APP_DIR"
