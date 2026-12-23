@@ -591,11 +591,11 @@ jobs:
 
             if [ -f "$plist" ]; then
               exec_name="$(python3 -c '
-                import plistlib, sys
-                with open(sys.argv[1], "rb") as f:
-                    d = plistlib.load(f)
-                print(d.get("CFBundleExecutable", ""))
-              ' "$plist" 2>/dev/null || true)"
+import plistlib, sys
+with open(sys.argv[1], "rb") as f:
+    d = plistlib.load(f)
+print(d.get("CFBundleExecutable", ""))
+' "$plist" 2>/dev/null || true)"
             fi
 
             if [ -n "$exec_name" ] && [ -f "$bundle/$exec_name" ]; then
@@ -612,31 +612,34 @@ jobs:
 
             cp -f FBPNotifyBridge.dylib "$bundle/FBPNotifyBridge.dylib"
 
-            python3 - <<'PY' "$bin_path"
-          import sys, lief
-
-          path = sys.argv[1]
-          target = "@loader_path/FBPNotifyBridge.dylib"
-          fat = lief.MachO.parse(path)
-
-          for binary in fat:
-              existing = {lib.name for lib in binary.libraries}
-              if target in existing:
-                  continue
-              binary.add_library(target)
-
-          config = lief.MachO.Builder.config_t()
-          config.linkedit = True
-          fat.write(path, config)
-          PY
+            local mode
+            mode="$(stat -c '%a' "$bin_path" 2>/dev/null || echo "755")"
 
             python3 - <<'PY' "$bin_path"
-          import sys, lief
-          fat = lief.MachO.parse(sys.argv[1])
-          libs = [lib.name for b in fat for lib in b.libraries]
-          assert any("FBPNotifyBridge.dylib" in x for x in libs), f"Eksik: {sys.argv[1]}"
-          print(f"OK: {sys.argv[1]}")
-          PY
+import sys, lief
+
+path = sys.argv[1]
+target = "@loader_path/FBPNotifyBridge.dylib"
+fat = lief.MachO.parse(path)
+
+for binary in fat:
+    existing = {lib.name for lib in binary.libraries}
+    if target in existing:
+        continue
+    binary.add_library(target)
+
+fat.write(path)
+PY
+
+            chmod "$mode" "$bin_path" 2>/dev/null || true
+
+            python3 - <<'PY' "$bin_path"
+import sys, lief
+fat = lief.MachO.parse(sys.argv[1])
+libs = [lib.name for b in fat for lib in b.libraries]
+assert any("FBPNotifyBridge.dylib" in x for x in libs), f"Eksik: {sys.argv[1]}"
+print(f"OK: {sys.argv[1]}")
+PY
           }
 
           inject_lief "$APP_DIR"
