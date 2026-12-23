@@ -583,11 +583,11 @@ jobs:
 
             if [ -f "$plist" ] && command -v python3 >/dev/null 2>&1; then
               exec_name="$(python3 -c '
-import plistlib, sys
-with open(sys.argv[1], "rb") as f:
-    d = plistlib.load(f)
-print(d.get("CFBundleExecutable", ""))
-' "$plist" 2>/dev/null || true)"
+              import plistlib, sys
+              with open(sys.argv[1], "rb") as f:
+                  d = plistlib.load(f)
+              print(d.get("CFBundleExecutable", ""))
+              ' "$plist" 2>/dev/null || true)"
             fi
 
             if [ -n "$exec_name" ] && [ -f "$bundle/$exec_name" ]; then
